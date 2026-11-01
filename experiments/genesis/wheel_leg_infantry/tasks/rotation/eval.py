@@ -44,6 +44,17 @@ def _parse_args(argv=None):
     return args
 
 
+# def _apply_terrain_overrides(env_cfg, args):
+#     preset = args.terrain or env_cfg.get("terrain", {}).get("preset", "plane")
+#     if preset == "flat":
+#         preset = "plane"
+#     env_cfg["terrain"] = default_terrain_cfg(preset)
+#     if args.terrain_size is not None:
+#         env_cfg["terrain"]["tile_size"] = list(args.terrain_size)
+#     if args.difficulty is not None:
+#         env_cfg["terrain"]["difficulty"] = args.difficulty
+#         env_cfg["terrain"] = resolve_terrain_cfg(env_cfg["terrain"])
+
 def _apply_terrain_overrides(env_cfg, args):
     preset = args.terrain or env_cfg.get("terrain", {}).get("preset", "plane")
     if preset == "flat":
@@ -54,7 +65,8 @@ def _apply_terrain_overrides(env_cfg, args):
     if args.difficulty is not None:
         env_cfg["terrain"]["difficulty"] = args.difficulty
         env_cfg["terrain"] = resolve_terrain_cfg(env_cfg["terrain"])
-
+        env_cfg.pop("terrain_weights",None)
+        env_cfg.pop("terrain_variants",None)
 
 def print_evaluation_diagnostics(env, step):
     print(
