@@ -69,6 +69,18 @@ def load_actor_state_dict(checkpoint_path: Path) -> dict[str, torch.Tensor]:
 
     return checkpoint["actor_state_dict"]
 
+def load_student_state_dict(checkpoint_path: Path) -> dict[str, torch.Tensor]:
+    """从 checkpoint 中读取 student 权重。"""
+    checkpoint = torch.load(
+        checkpoint_path,
+        map_location="cpu",
+        weights_only=False,
+    )
+
+    if "student_state_dict" not in checkpoint:
+        raise KeyError(f"Checkpoint 缺少 student_state_dict: {checkpoint_path}")
+
+    return checkpoint["student_state_dict"]
 
 def infer_obs_dim(state_dict: dict[str, torch.Tensor]) -> int:
     """从第一层 Linear 权重推断 policy observation 维度。"""
@@ -143,6 +155,51 @@ def build_actor_spec(
     )
 
 
+
+
+def build_student_spec(
+    state_dict: dict[str, torch.Tensor],
+    configs: dict[str, Any],
+) -> ActorSpec:
+    """根据 checkpoint 和训练配置生成 actor 结构描述。"""
+    train_cfg = configs["train_cfg"]
+    env_cfg = configs["env_cfg"]
+    actor_cfg = train_cfg["student"]
+
+    model_class = actor_cfg.get("class_name", "MLPModel")
+    if model_class != "MLPModel":
+        raise NotImplementedError(
+            f"当前导出脚本只支持 MLPModel，实际为 {model_class!r}"
+        )
+
+    student_obs_group = train_cfg.get("obs_groups", {}).get("student", ["policy"])
+    if student_obs_group != ["policy"]:
+        raise NotImplementedError(
+            "当前导出脚本要求 student obs_groups == ['policy']，"
+            f"实际为 {student_obs_group!r}"
+        )
+
+    obs_dim = infer_obs_dim(state_dict)
+
+    # 防止拿错 cfgs.pkl：配置中的观测维度应与 checkpoint 第一层完全一致。
+    cfg_obs_dim = configs.get("obs_cfg", {}).get("num_policy_obs")
+    if cfg_obs_dim is not None and int(cfg_obs_dim) != obs_dim:
+        raise ValueError(
+            "Checkpoint 与 cfgs.pkl 不匹配："
+            f"checkpoint obs_dim={obs_dim}，"
+            f"cfgs.pkl num_policy_obs={cfg_obs_dim}"
+        )
+
+    return ActorSpec(
+        obs_dim=obs_dim,
+        num_actions=int(env_cfg["num_actions"]),
+        hidden_dims=list(actor_cfg["hidden_dims"]),
+        activation=str(actor_cfg["activation"]),
+        distribution_cfg=dict(actor_cfg["distribution_cfg"]),
+    )
+
+
+
 def build_actor(spec: ActorSpec) -> MLPModel:
     """按训练配置重建 actor。"""
     dummy_obs = TensorDict(
@@ -160,6 +217,22 @@ def build_actor(spec: ActorSpec) -> MLPModel:
         distribution_cfg=spec.distribution_cfg,
     )
 
+def build_student(spec: ActorSpec) -> MLPModel:
+    """按训练配置重建 student."""
+    dummy_obs = TensorDict(
+        {"policy": torch.zeros(1, spec.obs_dim, dtype=torch.float32)},
+        batch_size=[1],
+    )
+
+    return MLPModel(
+        dummy_obs,
+        {"student": ["policy"]},
+        "student",
+        spec.num_actions,
+        hidden_dims=spec.hidden_dims,
+        activation=spec.activation,
+        distribution_cfg=spec.distribution_cfg,
+    )
 
 def load_checkpoint_and_config(
     args: argparse.Namespace,
@@ -343,35 +416,62 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--opset", type=int, default=18)
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--distillation", action="store_true", help="是否为蒸馏训练的 actor")
 
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    if args.distillation:
+        checkpoint_path, configs = load_checkpoint_and_config(args)
+        print(f"[export] checkpoint: {checkpoint_path}")
 
-    checkpoint_path, configs = load_checkpoint_and_config(args)
-    print(f"[export] checkpoint: {checkpoint_path}")
+        state_dict = load_student_state_dict(checkpoint_path)
+        spec = build_student_spec(state_dict, configs)
 
-    state_dict = load_actor_state_dict(checkpoint_path)
-    spec = build_actor_spec(state_dict, configs)
+        print(
+            "[export] student: "
+            f"obs_dim={spec.obs_dim}, "
+            f"num_actions={spec.num_actions}, "
+            f"hidden_dims={spec.hidden_dims}, "
+            f"activation={spec.activation}, "
+            f"distribution={spec.distribution_cfg.get('class_name')}"
+        )
 
-    print(
-        "[export] actor: "
-        f"obs_dim={spec.obs_dim}, "
-        f"num_actions={spec.num_actions}, "
-        f"hidden_dims={spec.hidden_dims}, "
-        f"activation={spec.activation}, "
-        f"distribution={spec.distribution_cfg.get('class_name')}"
-    )
+        student = build_student(spec)
+        student.load_state_dict(state_dict, strict=True)
+        student.to("cpu").eval()
+        print("[export] student 权重加载完成（strict=True）。")
 
-    actor = build_actor(spec)
-    actor.load_state_dict(state_dict, strict=True)
-    actor.to("cpu").eval()
-    print("[export] actor 权重加载完成（strict=True）。")
+        # as_onnx() 负责把训练时的分布策略转换成确定性部署输出。
+        onnx_model = student.as_onnx(verbose=args.verbose).to("cpu").eval()
 
-    # as_onnx() 负责把训练时的分布策略转换成确定性部署输出。
-    onnx_model = actor.as_onnx(verbose=args.verbose).to("cpu").eval()
+      
+
+    else:
+        checkpoint_path, configs = load_checkpoint_and_config(args)
+        print(f"[export] checkpoint: {checkpoint_path}")
+
+        state_dict = load_actor_state_dict(checkpoint_path)
+        spec = build_actor_spec(state_dict, configs)
+
+        print(
+            "[export] actor: "
+            f"obs_dim={spec.obs_dim}, "
+            f"num_actions={spec.num_actions}, "
+            f"hidden_dims={spec.hidden_dims}, "
+            f"activation={spec.activation}, "
+            f"distribution={spec.distribution_cfg.get('class_name')}"
+        )
+
+        actor = build_actor(spec)
+        actor.load_state_dict(state_dict, strict=True)
+        actor.to("cpu").eval()
+        print("[export] actor 权重加载完成（strict=True）。")
+
+        # as_onnx() 负责把训练时的分布策略转换成确定性部署输出。
+        onnx_model = actor.as_onnx(verbose=args.verbose).to("cpu").eval()
 
     test_inputs = make_reference_inputs(spec.obs_dim)
     references = get_reference_outputs(onnx_model, test_inputs)

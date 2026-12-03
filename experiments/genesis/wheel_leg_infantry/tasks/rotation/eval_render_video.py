@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import genesis as gs
+import numpy as np
 import torch
 
 from ...terrains import TERRAIN_PRESETS, default_terrain_cfg, resolve_terrain_cfg
@@ -23,22 +24,22 @@ from .env import RotateEnv
 import math
 
 DEFAULT_COMMAND_SEQUENCE = [
-    {"step": 0, "lin_vel": 0.3, "ang_vel": 0.0, "base_height": 0.28, "gimbal_yaw_vel": 0.0, "translation_direction": 0.0},
-    {"step": 500, "ang_vel": -8.0,"translation_direction": math.pi/2,"gimbal_yaw_vel": -0.5},
+    {"step": 0, "lin_vel": 0.2, "ang_vel": 12.0, "base_height": 0.28, "gimbal_yaw_vel": 0, "translation_direction":0},
+    {"step": 500, "ang_vel": 10.0,"lin_vel": 0.75, "gimbal_yaw_vel": 0.0, "translation_direction": math.pi/2},
     # {"step": 1167, "ang_vel": 0.0},
     # {"step": 1333, "ang_vel": 3.0,"base_height": 0.30},
     # {"step": 2000, "ang_vel": 0.0},
     # {"step": 2167, "ang_vel": 6.0,"base_height": 0.25},
     # {"step": 2833, "ang_vel": 0.0},
-    {"step": 1000, "ang_vel": -8.0, "lin_vel": 0.5,"gimbal_yaw_vel": 0.0},
+    {"step": 1000, "ang_vel": -12.0, "lin_vel": 0.75},
     # {"step": 3667, "ang_vel": 0.0},
     # {"step": 3833, "ang_vel": 10.0},
     # {"step": 4500, "ang_vel": 0.0},
-    {"step": 1500,"lin_vel": 0.75, "ang_vel": -10.0,"base_height": 0.34,"translation_direction": math.pi},
-    # {"step": 5333, "ang_vel": 0.0},
-    # {"step": 5500, "ang_vel": 13.0},
-    # {"step": 6167, "ang_vel": 0.0},
-    {"step": 2000, "ang_vel": -10.0,"base_height": 0.34,"translation_direction": 0},
+    # {"step": 1500,"lin_vel": 0.75, "ang_vel": -10.0,"base_height": 0.34,"translation_direction": math.pi},
+    # # {"step": 5333, "ang_vel": 0.0},
+    # # {"step": 5500, "ang_vel": 13.0},
+    # # {"step": 6167, "ang_vel": 0.0},
+    # {"step": 2000, "ang_vel": -10.0,"base_height": 0.34,"translation_direction": 0},
     # {"step": 7000, "ang_vel": 0.0},
 ]
 
@@ -74,7 +75,8 @@ def _apply_terrain_overrides(env_cfg, args):
     if args.difficulty is not None:
         env_cfg["terrain"]["difficulty"] = args.difficulty
         env_cfg["terrain"] = resolve_terrain_cfg(env_cfg["terrain"])
-
+        env_cfg.pop("terrain_weights",None)
+        env_cfg.pop("terrain_variants",None)
 
 class CommandSequenceExecutor:
     def __init__(self, sequence: list[dict]):
@@ -154,13 +156,14 @@ def main():
     # 因此通过 visualizer 直接创建相机并手动 build。
     video_path = output_dir / f"eval_{run_dir.name}.mp4"
     fps = args.fps if args.fps is not None else max(1, round(1.0 / float(env.dt)))
-    cam_offset = (1.2, -2.0, 1.0)
+    cam_offset = (2.2, -2.5, 1.0)
     cam_lookat_z = 0.4
     print(f"[eval_render_video] adding camera and starting recording... (fps={fps})")
     cam = env.scene.visualizer.add_camera(
         res=(1280, 720),
-        pos=cam_offset,
-        lookat=(0.0, 0.0, cam_lookat_z),
+        pos=(2.0,7.0,0.5),
+        # pos=cam_offset,
+        lookat=(2.0, 12.0, 0.25),
         up=(0.0, 0.0, 1.0),
         model="pinhole",
         fov=30,
@@ -199,6 +202,13 @@ def main():
 
     obs_dict = env.reset()
     step = 0
+
+    # 部署回放数据：每拍记录 policy 观测（模型输入）和动作输出。
+    obs_hist = []
+    action_hist = []
+    done_hist = []
+    step_hist = []
+    dt = float(env.dt)
     
     print("[eval_render_video] starting evaluation...")
     with torch.no_grad():
@@ -215,14 +225,19 @@ def main():
             
             env._update_observations()
             obs_dict = env.get_observations()
+            obs_hist.append(obs_dict["policy"][0].detach().cpu().numpy().astype(np.float32))
             actions = policy(obs_dict)
+            action_hist.append(actions[0].detach().cpu().numpy().astype(np.float32))
             obs_dict, rews, dones, infos = env.step(actions)
+            done_hist.append(bool(dones[0].item()))
+            step_hist.append(step)
             
             base_pos = env.base_pos[0].detach().cpu().tolist()
             cam.set_pose(
                 pos=(base_pos[0] + cam_offset[0], base_pos[1] + cam_offset[1], base_pos[2] + cam_offset[2]),
                 lookat=(base_pos[0], base_pos[1], base_pos[2] + cam_lookat_z),
             )
+            # print(f"step:{step}:{base_pos[0]},{base_pos[1]},{base_pos[2]}")
             cam.render()
             
             metrics["step"].append(step)
@@ -274,6 +289,44 @@ def main():
     with open(cmd_seq_path, "w") as f:
         json.dump(DEFAULT_COMMAND_SEQUENCE, f, indent=2)
     print(f"[eval_render_video] command sequence: {cmd_seq_path}")
+
+    # 保存部署回放数据。obs 是 policy(obs_dict) 的输入，即 obs_dict["policy"]。
+    # 回放时 t=0 发 RESET；若 dones[t-1] 为真，说明上一拍后环境已重置，
+    # 第 t 拍也要发 RESET 并换新 session。
+    obs_array = np.stack(obs_hist).astype(np.float32) if obs_hist else np.zeros((0, 0), dtype=np.float32)
+    action_array = np.stack(action_hist).astype(np.float32) if action_hist else np.zeros((0, 0), dtype=np.float32)
+    rollout_path = output_dir / f"eval_{run_dir.name}_rollout.npz"
+    np.savez(
+        rollout_path,
+        obs=obs_array,
+        actions=action_array,
+        steps=np.asarray(step_hist, dtype=np.int64),
+        dones=np.asarray(done_hist, dtype=bool),
+        dt=np.asarray(dt, dtype=np.float32),
+    )
+    print(
+        f"[eval_render_video] rollout NPZ: {rollout_path} "
+        f"(obs={obs_array.shape}, actions={action_array.shape})"
+    )
+
+    rollout_meta = {
+        "source": "eval_render_video.py",
+        "run_dir": str(run_dir),
+        "checkpoint": str(checkpoint_path),
+        "terrain": args.terrain,
+        "difficulty": args.difficulty,
+        "seed": args.seed,
+        "obs_group": "policy",
+        "obs_dim": int(obs_array.shape[1]) if obs_array.ndim == 2 else 0,
+        "action_dim": int(action_array.shape[1]) if action_array.ndim == 2 else 0,
+        "dt": dt,
+        "steps": len(step_hist),
+        "replay_note": "Send RESET at t=0 and at any t where dones[t-1] is true; otherwise one continuous session with sequence+1.",
+    }
+    meta_path = output_dir / f"eval_{run_dir.name}_rollout.json"
+    with open(meta_path, "w") as f:
+        json.dump(rollout_meta, f, indent=2)
+    print(f"[eval_render_video] rollout meta: {meta_path}")
     
     print(f"[eval_render_video] done!")
 
