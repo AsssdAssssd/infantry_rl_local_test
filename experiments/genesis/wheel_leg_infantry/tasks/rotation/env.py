@@ -38,9 +38,9 @@ class RotateEnv(RotateRewards, LocomotionEnv):
         show_viewer=False,
     ):
         # 父类 __init__ 末尾会 reset，而 reset 会调用子类 hook，所以先把云台状态准备好。
-        self.gimbal_joint_names: tuple[str, ...] = tuple(env_cfg.get("gimbal_joint_names"))
-        if len(self.gimbal_joint_names) != 2:
-            raise ValueError("rotate currently supports exactly one gimbal yaw joint")
+        self.gimbal_joint_names: tuple[str, ...] = tuple(env_cfg.get("gimbal_joint_names") or ())
+        if len(self.gimbal_joint_names) not in (0, 1, 2):
+            raise ValueError("rotate supports 0, 1 (yaw), or 2 (yaw+pitch) gimbal joints")
         self.gimbal_joint_ang_scale = float(env_cfg.get("gimbal_joint_ang_scale", math.pi))
         self.gimbal_dof_idx: Optional[torch.Tensor] = None
 
@@ -61,13 +61,17 @@ class RotateEnv(RotateRewards, LocomotionEnv):
             show_viewer=show_viewer,
         )
 
-        # 机器人已建好，拿云台 DOF 索引。
-        self.gimbal_dof_idx = self._joint_dof_indices(self.gimbal_joint_names) #2
-        kp = torch.full((2,), 15.0, dtype=gs.tc_float, device=self.device)  #同其余joint，后写到config里面 TODO
-        kd = torch.full((2,), 0.6, dtype=gs.tc_float, device=self.device)
-        self.robot.set_dofs_kp(kp.tolist(), self.gimbal_dof_idx)
-        self.robot.set_dofs_kv(kd.tolist(), self.gimbal_dof_idx)
-        self.robot.set_dofs_force_range([-8.0, -8.0], [8.0, 8.0], self.gimbal_dof_idx)
+        # 机器人已建好，拿云台 DOF 索引；real 模型可以没有云台关节。
+        if self.gimbal_joint_names:
+            self.gimbal_dof_idx = self._joint_dof_indices(self.gimbal_joint_names)
+            count = len(self.gimbal_joint_names)
+            kp = torch.full((count,), 15.0, dtype=gs.tc_float, device=self.device)
+            kd = torch.full((count,), 0.6, dtype=gs.tc_float, device=self.device)
+            self.robot.set_dofs_kp(kp.tolist(), self.gimbal_dof_idx)
+            self.robot.set_dofs_kv(kd.tolist(), self.gimbal_dof_idx)
+            self.robot.set_dofs_force_range([-8.0] * count, [8.0] * count, self.gimbal_dof_idx)
+        else:
+            self.gimbal_dof_idx = None
 
     # ============ 地形：rotation 自己的多地形混合 ============
 
@@ -114,16 +118,20 @@ class RotateEnv(RotateRewards, LocomotionEnv):
     # ============ 命令管道：五维命令，方向以 sin/cos 单独提供给 actor ============
 
     def _has_direction_command(self):
-        # 旧 run 的四维命令仍可用于评估；新训练使用五维命令。
-        return self.command_cfg["num_commands"] == 5
+        # 4 维: [vx, wz, height, direction]；5 维: [vx, wz, height, gimbal_rate, direction]。
+        return self.command_cfg["num_commands"] >= 4
+
+    def _direction_index(self):
+        return 4 if self.command_cfg["num_commands"] == 5 else 3
 
     def _build_commands_scale(self):
         scales = [
             self.obs_scales["lin_vel"],
             self.obs_scales["ang_vel"],
             self.obs_scales["base_height"],
-            self.obs_scales["gimbal_yaw_vel"],
         ]
+        if self.command_cfg["num_commands"] == 5:
+            scales.append(self.obs_scales["gimbal_yaw_vel"])
         if self._has_direction_command():
             scales.append(self.obs_scales.get("translation_direction", 1.0))
         return torch.tensor(
@@ -134,10 +142,11 @@ class RotateEnv(RotateRewards, LocomotionEnv):
 
     def _build_command_limits(self):
         lower, upper = super()._build_command_limits()
+        ranges = []
+        if self.command_cfg["num_commands"] == 5:
+            ranges.append(self.command_cfg["gimbal_yaw_vel_range"])
         if self._has_direction_command():
-            ranges = [self.command_cfg["gimbal_yaw_vel_range"],self.command_cfg["translation_direction_range"]]
-        else:
-            ranges = [self.command_cfg["gimbal_yaw_vel_range"]]
+            ranges.append(self.command_cfg["translation_direction_range"])
         extra_lower = torch.tensor([r[0] for r in ranges], dtype=gs.tc_float, device=self.device)
         extra_upper = torch.tensor([r[1] for r in ranges], dtype=gs.tc_float, device=self.device)
         return torch.cat([lower, extra_lower]), torch.cat([upper, extra_upper])
@@ -158,13 +167,14 @@ class RotateEnv(RotateRewards, LocomotionEnv):
         super()._apply_command_ranges(values)
 
     def _get_command_observation_components(self):
-        # 不把有 ±pi 接缝的原始角度喂给网络，也不挪动原有四条命令。
-        return {"commands": self.commands[:, :4] * self.commands_scale[:4]}
+        # 4 维命令时只把前三条标量命令给 actor，方向用 sin/cos 在 task obs 里给。
+        count = 4 if self.command_cfg["num_commands"] == 5 else 3
+        return {"commands": self.commands[:, :count] * self.commands_scale[:count]}
 
     def get_translation_direction(self):
-        """相对云台参考 yaw：0 前、+pi/2 左、-pi/2 右、pi 后。"""
+        """相对 base/固定云台 yaw：0 前、+pi/2 左、-pi/2 右、pi 后。"""
         if self._has_direction_command():
-            return self.commands[:, 4]
+            return self.commands[:, self._direction_index()]
         return torch.zeros_like(self.commands[:, 0])
 
     def _initialize_task_buffers(self):
@@ -205,9 +215,11 @@ class RotateEnv(RotateRewards, LocomotionEnv):
         if isinstance(self.terrain, RotationTerrain):
             self._resample_mixed_base_height(envs_idx)
         
-        if self.is_stable_dir:
-            gimbal_trans_dir = self.commands[selected,4]
-            self.commands[selected,4] = _wrap(gimbal_trans_dir -self.base_init_yaw[selected] )
+        if self.is_stable_dir and self.gimbal_dof_idx is None:
+            index = self._direction_index()
+            self.commands[selected, index] = _wrap(
+                self.commands[selected, index] - self.base_init_yaw[selected]
+            )
         selected = slice(None) if envs_idx is None else envs_idx
         position = self.base_pos[selected, :2]
         self.translation_path_origin[selected] = position
@@ -276,34 +288,42 @@ class RotateEnv(RotateRewards, LocomotionEnv):
         if self.gimbal_dof_idx is None:
             return
 
-        world_target = self.gimbal_yaw_ref #更改，不依靠策略的输出
-        # 世界朝向最短路径误差 → 加到当前（未 wrap 的）关节角上，避免 ±π 处 2π 跳变
+        world_target = self.gimbal_yaw_ref
         err = _wrap(world_target - self.gimbal_world_yaw)
         joint_target = (self.gimbal_yaw_ang + err).unsqueeze(-1)
-        pitch_joint_keep = torch.full((self.num_envs,1),math.radians(-5.0),dtype=gs.tc_float,device=gs.device)
-
-        self.robot.control_dofs_position(torch.cat([joint_target,pitch_joint_keep],dim=-1), self.gimbal_dof_idx)
+        if len(self.gimbal_joint_names) == 2:
+            pitch_joint_keep = torch.full((self.num_envs, 1), math.radians(-5.0), dtype=gs.tc_float, device=gs.device)
+            joint_target = torch.cat([joint_target, pitch_joint_keep], dim=-1)
+        self.robot.control_dofs_position(joint_target, self.gimbal_dof_idx)
 
     def _update_task_state(self):
-        """更新云台关节角、世界朝向与积分参考角；在奖励计算前调用。"""
-        if self.gimbal_dof_idx is None:
-            return
-        gimbal_pos = self.robot.get_dofs_position(self.gimbal_dof_idx)
-        gimbal_vel = self.robot.get_dofs_velocity(self.gimbal_dof_idx)
-        self.gimbal_yaw_ang.copy_(gimbal_pos[:, 0])
+        """更新云台状态；固定云台时直接把 base yaw 当作平移参考。"""
         base_yaw = torch.deg2rad(self.base_euler[:, 2])
-        self.gimbal_world_yaw.copy_(_wrap(base_yaw + self.gimbal_yaw_ang))
-        # 参考角按“云台世界 yaw 速率”命令积分；command=0 时保持不变。
-        self.gimbal_yaw_ref.copy_(_wrap(self.gimbal_yaw_ref + self.commands[:, 3] * self.dt))
-        self.gimbal_yaw_abs_vel.copy_(self.robot.get_ang()[:, 2] + gimbal_vel[:, 0])
+        if self.gimbal_dof_idx is not None:
+            gimbal_pos = self.robot.get_dofs_position(self.gimbal_dof_idx)
+            gimbal_vel = self.robot.get_dofs_velocity(self.gimbal_dof_idx)
+            self.gimbal_yaw_ang.copy_(gimbal_pos[:, 0])
+            self.gimbal_world_yaw.copy_(_wrap(base_yaw + self.gimbal_yaw_ang))
+            self.gimbal_yaw_ref.copy_(_wrap(self.gimbal_yaw_ref + self.commands[:, 3] * self.dt))
+            self.gimbal_yaw_abs_vel.copy_(self.robot.get_ang()[:, 2] + gimbal_vel[:, 0])
+        else:
+            self.gimbal_yaw_ang.zero_()
+            self.gimbal_world_yaw.copy_(base_yaw)
+            self.gimbal_yaw_ref.copy_(base_yaw)
+            self.gimbal_yaw_abs_vel.copy_(self.robot.get_ang()[:, 2])
         self._update_translation_metrics()
 
     def _reset_task_buffers(self, env_idx):
         selected = slice(None) if env_idx is None else env_idx
         # 初始 base 姿态与云台默认角都为 0（单位四元数），故参考角从 0 起。
         self.gimbal_yaw_ang[selected] = 0.0
-        self.gimbal_world_yaw[selected] =  torch.deg2rad(self.base_euler[selected,2])
-        self.gimbal_yaw_ref[selected] =  torch.deg2rad(self.base_euler[selected,2])
+        if self.gimbal_dof_idx is not None:
+            self.gimbal_world_yaw[selected] = 0.0
+            self.gimbal_yaw_ref[selected] = 0.0
+        else:
+            base_yaw = torch.deg2rad(self.base_euler[selected, 2])
+            self.gimbal_world_yaw[selected] = base_yaw
+            self.gimbal_yaw_ref[selected] = base_yaw
         self.gimbal_yaw_abs_vel[selected] = 0.0
         self.translation_window_age[selected] = 0
         self.translation_path_origin[selected] = self.base_pos[selected, :2]
@@ -318,31 +338,27 @@ class RotateEnv(RotateRewards, LocomotionEnv):
     # ============ 观测（父类任务扩展点） ============
 
     def _get_task_observation_components(self):
-        base_yaw = torch.deg2rad(self.base_euler[:, 2])
-        rel = _wrap(self.gimbal_world_yaw - base_yaw)  # base → gimbal 相对角
-        err = _wrap(self.gimbal_yaw_ref - self.gimbal_world_yaw)  # 离目标还差多少
         direction = self.get_translation_direction()
-        return {
-            **({"translation_direction": torch.stack(
-                [torch.sin(direction), torch.cos(direction)], dim=-1)
-            } if self._has_direction_command() else {}), #前面只味4个            # "gimbal_yaw_joint": (self.gimbal_world_yaw * self.obs_scales["gimbal_yaw_angle"]).unsqueeze(-1),  # 1
-            "gimbal_yaw_2_base_angle": torch.stack([torch.sin(rel), torch.cos(rel)], dim=-1),  # 2
-            # "gimbal_yaw_error": torch.stack([torch.sin(err), torch.cos(err)], dim=-1),  # 2
-            # "gimbal_yaw_abs_vel": (
-            #     self.gimbal_yaw_abs_vel * self.obs_scales["gimbal_yaw_vel"]
-            # ).unsqueeze(-1),  # 1
-            # 前向速度估计（IMU 比力 + 轮速互补滤波，赛博真机接口）。base 系 x 分量；
-            # 本车非完整约束，base 横向≈0，故策略可用 cos(rel) 投到云台系前向。
-            # "estimated_forward_vel": (
-            #     self.estimated_base_lin_vel * self.obs_scales["lin_vel"]
-            # ).unsqueeze(-1),  # 1       ？ TODO这个后续好像都不用了
-        }
+        components = {}
+        if self._has_direction_command():
+            components["translation_direction"] = torch.stack(
+                [torch.sin(direction), torch.cos(direction)], dim=-1
+            )
+        if self.gimbal_joint_names:
+            base_yaw = torch.deg2rad(self.base_euler[:, 2])
+            rel = _wrap(self.gimbal_world_yaw - base_yaw)
+            components["gimbal_yaw_2_base_angle"] = torch.stack(
+                [torch.sin(rel), torch.cos(rel)], dim=-1
+            )
+        return components
 
     def _get_task_privileged_observation_components(self):
-        return {
-            "privileged_gimbal_world_yaw": torch.stack(
+        components = {}
+        if self.gimbal_joint_names:
+            components["privileged_gimbal_world_yaw"] = torch.stack(
                 [torch.sin(self.gimbal_world_yaw), torch.cos(self.gimbal_world_yaw)], dim=-1
-            ),
+            )
+        components.update({
             # "privileged_gimbal_yaw_ref": self.gimbal_yaw_ref.unsqueeze(-1),#有必要给吗，这之前是为了给云台闭环的。现在都是开换了，，其实执行成什么样子和现在是什么样子总是有个差距的，，其实更严的应该说是pd控制器就是有个稳态误差的,,,算了我觉得这种没必要
             "privileged_base_height": (self.base_height * self.obs_scales["base_height"]).unsqueeze(-1), #确实还是给，我看基础的里面好像只有分别的两条腿的长度
             "privileged_translation_path_progress": (
@@ -370,7 +386,8 @@ class RotateEnv(RotateRewards, LocomotionEnv):
             #4. last_5_action（主要包含3的位移/command+云台abs/速度大小，先固定给5帧，考虑提config）
 
         #方向和速度的质量都给critical来评测
-        }
+        })
+        return components
 
     # ============ 诊断 ============
 

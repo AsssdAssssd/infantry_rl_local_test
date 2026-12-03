@@ -145,10 +145,10 @@ class RotationTerrain(TerrainPatches):
 
     # 当前 rotation 机构的 base_height 可行接触区间（含轮半径、hip offset）。
     # 仅对左右腿一长一短（坡沿 y）产生额外 delta。
-    WHEEL_HALF_TRACK_M = 0.222
+    WHEEL_HALF_TRACK_M = 0.2336
     SUPPORT_HALF_X_M = 0.24
-    BASE_HEIGHT_CONTACT_MIN_M = 0.1848
-    BASE_HEIGHT_CONTACT_MAX_M = 0.3988
+    BASE_HEIGHT_CONTACT_MIN_M = 0.0782
+    BASE_HEIGHT_CONTACT_MAX_M = 0.29034
     BASE_HEIGHT_SAFETY_M = 0.01
 
     def __init__(self, spec, *, base=None, num_envs=1):

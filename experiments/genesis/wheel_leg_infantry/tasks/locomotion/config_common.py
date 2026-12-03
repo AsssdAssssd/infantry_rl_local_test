@@ -16,7 +16,7 @@ def get_env_cfg() -> dict:
         "num_actions": 6,
         "num_joints": 4,
         "num_wheels": 2,
-        "robot_mjcf": "assets/robot/wheelbipeV14_2/mjcf/wheelbipeV14_2.xml",
+        "robot_mjcf": "assets/robot/real/mjcf/model.xml",
         # 地形由所选配置决定，也可通过 --terrain 覆盖。
         "terrain": default_terrain_cfg("plane"),
         "randomization": default_randomization_cfg(dynamics_enabled=True, sensors_enabled=True),
@@ -40,8 +40,8 @@ def get_env_cfg() -> dict:
         "spring_names": ["left_spring2_joint", "right_spring2_joint"],
         "base_link_name": "base_link",
         # 虚拟腿仅作为观测和诊断；站立目标使用平地上的实际 base z。
-        "leg_upper_link_length": 0.21,
-        "leg_lower_link_length": 0.25,
+        "leg_upper_link_length": 0.2112,
+        "leg_lower_link_length": 0.25685,
         # 同时用于目标摆角限幅与实际摆角越界惩罚，单位 rad。
         "leg_angle_limit_range": [-math.pi / 6 , math.pi / 6],
         "min_upper_link_angle": 0.5 * math.pi,
@@ -49,14 +49,14 @@ def get_env_cfg() -> dict:
         "gas_spring_preload_force": 420.0,
         "gas_spring_stiffness": 0.0,
         "gas_spring_damping": 0.0,
-        "gas_spring_max_compression": 0.06,
+        "gas_spring_max_compression": 0.051,
         "wheel_contact_force_threshold": 1.0,
         "base_contact_force_threshold": 5.0,
         "landing_penalty_duration_s": 0.30,
         "joint_kp": 60.0,
         "joint_kd": 3.0,
         "wheel_kd": 0.3,
-        "joint_force_limit": 40.0,
+        "joint_force_limit": 54.0,
         "wheel_force_limit": 5.0,
         "joint_pos_scale": 1.2,
         "wheel_vel_scale": 70.0,
@@ -70,7 +70,7 @@ def get_env_cfg() -> dict:
         "tilt_termination_duration_s": 0.20,
         "base_contact_termination_duration_s": 0.1,
         # 从 0.22 m 起步只保留很小的落地行程，避免策略还没输出就先自由落体。
-        "base_init_pos_range": [[0.0, 0.0], [0.0, 0.0], [0.22, 0.22]],
+        "base_init_pos_range": [[0.0, 0.0], [0.0, 0.0], [0.12, 0.12]],
         "base_init_rpy_offset_range_deg": [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
         "base_init_lin_vel_range": [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
         "base_init_ang_vel_range": [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
@@ -82,6 +82,7 @@ def get_env_cfg() -> dict:
 def get_obs_cfg() -> dict:
     return {
         "critic_wheel_slip": True,  # 左右轮打滑事件标志，打滑为 1，否则为 0。
+        "velocity_estimator": {"wheel_radius": 0.065},
         # actor 使用 IMU、轮速等真机观测
         "imu": {
             "link_name": "base_link",
